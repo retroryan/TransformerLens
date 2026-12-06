@@ -351,6 +351,7 @@ def determine_architecture_from_hf_config(hf_config):
             "mamba2": "Mamba2ForCausalLM",
             "mistral": "MistralForCausalLM",
             "olmo_hybrid": "OlmoHybridForCausalLM",
+            "olmicro": "OlmicroForCausalLM",
             "mistral3": "Mistral3ForConditionalGeneration",
             "mixtral": "MixtralForCausalLM",
             "mpt": "MptForCausalLM",

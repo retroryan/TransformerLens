@@ -200,6 +200,9 @@ from transformer_lens.model_bridge.supported_architectures.olmo3 import Olmo3Arc
 from transformer_lens.model_bridge.supported_architectures.olmo_hybrid import (
     OlmoHybridArchitectureAdapter,
 )
+from transformer_lens.model_bridge.supported_architectures.olmicro import (
+    OlmicroArchitectureAdapter,
+)
 from transformer_lens.model_bridge.supported_architectures.olmoe import OlmoeArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.openai_gpt import (
     OpenAIGPTArchitectureAdapter,
@@ -439,6 +442,7 @@ __all__ = [
     "Olmo2ArchitectureAdapter",
     "Olmo3ArchitectureAdapter",
     "OlmoHybridArchitectureAdapter",
+    "OlmicroArchitectureAdapter",
     "OlmoeArchitectureAdapter",
     "OptArchitectureAdapter",
     "PhiArchitectureAdapter",

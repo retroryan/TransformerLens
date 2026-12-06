@@ -607,6 +607,9 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
         attn_output = attn_output.transpose(1, 2).contiguous()
         attn_output = attn_output.reshape(*input_shape, -1)
 
+        # Adapter seam: the pattern-weighted values, before any output gate.
+        attn_output = self._pre_gate_output(attn_output)
+
         # --- Gated attention (Qwen3.5/Qwen3Next) ---
         if q_gate is not None:
             if hasattr(self, "hook_q_gate"):
@@ -664,6 +667,10 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
             attn_output = self.hook_out(attn_output)
 
         return attn_output, attn_weights
+
+    def _pre_gate_output(self, attn_output: torch.Tensor) -> torch.Tensor:
+        """Overridable seam on the pattern-weighted values, before any output gate."""
+        return attn_output
 
     def _pre_output_projection(self, attn_output: torch.Tensor) -> torch.Tensor:
         """Overridable seam applied before the output projection."""
