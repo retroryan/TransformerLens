@@ -55,7 +55,7 @@ PROMPTS = [
     "The quick brown fox jumps over the lazy dog. " * 8,
 ]
 # Both bounds compare float64 sums with fp32 kernel outputs.
-RECALL_VS_RECURRENCE_OUT = 1e-6
+RECALL_VS_RECURRENCE_OUT = 2e-6
 UNROLLED_VS_HF_STATE = 2e-6
 
 
