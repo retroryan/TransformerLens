@@ -5,7 +5,7 @@ that tensor, whether the hook point has a backward hook alone or a forward
 hook beside it, and hooking inside the recurrence must not change the
 gradient at the layer input. The metric is the difference of two logits at
 the last position. Parameters are frozen and the embedding output is the
-gradient leaf.
+gradient leaf. Each test runs on tiny OLMo Hybrid and tiny Olmicro models.
 
 The gradient at ``hook_q`` and ``hook_k`` is taken at the query and key
 before the kernel's L2 norm and before the GQA expansion, not at the
@@ -17,13 +17,16 @@ graph there, because the scan reads its output from the hooked trajectory.
 import pytest
 import torch
 
+from tests.integration.model_bridge.tiny_gdn_bridges import (
+    BRIDGE_CASES,
+    tiny_gdn_bridge,
+)
 from tests.integration.model_bridge.tiny_olmo_hybrid import (
     INNER_HOOKS,
     LINEAR_LAYERS,
     max_relative_error,
     prompt_tokens,
     scan_mode,
-    tiny_bridge,
 )
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge.bridge import TransformerBridge
@@ -32,9 +35,9 @@ METRIC_TOKENS = (5, 7)
 FP32_RELATIVE_TOLERANCE = 1e-5
 
 
-@pytest.fixture(scope="module", params=[True, False], ids=["neg_eigval", "pos_eigval"])
+@pytest.fixture(scope="module", params=BRIDGE_CASES)
 def bridge(request) -> TransformerBridge:
-    bridge = tiny_bridge(request.param)
+    bridge = tiny_gdn_bridge(request.param)
     bridge.requires_grad_(False)
     return bridge
 
