@@ -95,8 +95,14 @@ def _direction_changing_write(name: str, activation: torch.Tensor) -> torch.Tens
     return activation.flip(-1)
 
 
-def _pass_through(activation: torch.Tensor, hook: HookPoint) -> torch.Tensor:
-    return activation
+def _pass_through(fired: list[str]) -> Hook:
+    """A hook that records its name and returns the tensor it received."""
+
+    def hook_fn(activation: torch.Tensor, hook: HookPoint) -> torch.Tensor:
+        fired.append(hook.name)
+        return activation
+
+    return hook_fn
 
 
 def _ssm_state_hooks() -> list[str]:
@@ -126,17 +132,20 @@ CANARY_CASES = [
 def test_pass_through_hooks_leave_the_logits_bitwise_unchanged(
     bridge: TransformerBridge, tokens: torch.Tensor, eager_scan: bool
 ) -> None:
-    hooks: list[tuple[str, Hook]] = [
-        (f"blocks.{layer}.linear_attn.{name}", _pass_through)
+    names = [
+        f"blocks.{layer}.linear_attn.{name}"
         for layer in LINEAR_LAYERS
         for name in _writable_hooks(eager_scan)
     ]
+    fired: list[str] = []
+    hooks: list[tuple[str, Hook]] = [(name, _pass_through(fired)) for name in names]
     scan_fires: list[str] = []
     with scan_mode(bridge, eager_scan):
         unhooked = _logits(bridge, tokens, [])
         hooked = _logits(bridge, tokens, hooks + _scan_probe(scan_fires, eager_scan))
     if eager_scan:
         assert scan_fires == _ssm_state_hooks()
+    assert sorted(fired) == sorted(names)
     assert torch.equal(hooked, unhooked)
 
 
