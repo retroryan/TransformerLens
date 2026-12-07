@@ -7,7 +7,7 @@ to HF's native forward.
 """
 import inspect
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, NamedTuple, Optional
 
 import torch
 import torch.nn.functional as F
@@ -22,6 +22,31 @@ from transformer_lens.model_bridge.generalized_components.ssm_protocol import (
 )
 
 _MISSING = object()
+
+
+class RecallWeights(NamedTuple):
+    """Exact per-source decomposition of a gated delta rule layer's output.
+
+    ``weights[b, h, t, s]`` is how much of ``v_s`` the target ``t`` reads, so
+    ``o_t = sum_s weights[b, h, t, s] * v_s`` for every head. All tensors are float64.
+
+    Attributes:
+        weights: ``[batch, n_v_heads, target, source]``, zero above the diagonal.
+        query: The cached query after the kernel's normalization, recomputed in
+            float64: L2-normalized and scaled by ``1/sqrt(head_k_dim)``,
+            ``[batch, seq, n_v_heads, head_k_dim]``.
+        key: The cached key after the kernel's L2 normalization, recomputed in
+            float64, ``[batch, seq, n_v_heads, head_k_dim]``.
+
+    The normalization uses the kernel's formula, epsilon (1e-6) and scale, but
+    as ``x / sqrt(sum(x^2) + eps)`` in float64, where the kernel computes
+    ``x * rsqrt(sum(x^2) + eps)`` in float32. The two agree to fp32 rounding,
+    not bit for bit.
+    """
+
+    weights: torch.Tensor
+    query: torch.Tensor
+    key: torch.Tensor
 
 
 def _resolve_hf_fn(hf: torch.nn.Module, instance_attr: str, module_attr: str) -> Any:
@@ -440,7 +465,7 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
         non-pad positions; pad-position state is out of contract.
 
         Args:
-            cache: ActivationCache from ``run_with_cache(..., use_cache=False)``.
+            cache: ActivationCache from ``run_with_cache(tokens)`` on the bridge.
             layer_idx: Block index for this linear_attn layer.
             time_step: If given, return only ``S`` at that position
                 (``[batch, n_v_heads, head_k_dim, head_v_dim]``). None returns
@@ -464,7 +489,7 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
             if key not in cache:
                 raise RuntimeError(
                     f"compute_ssm_state needs {key!r} in cache. Run "
-                    "run_with_cache(tokens, use_cache=False) on the bridge first."
+                    "run_with_cache(tokens) on the bridge first."
                 )
 
         q = cache[q_key].float()  # [batch, seq, n_k_heads, head_k_dim]
@@ -517,7 +542,7 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
           because the key-removal term is dropped.
 
         Args:
-            cache: ActivationCache from ``run_with_cache(..., use_cache=False)``.
+            cache: ActivationCache from ``run_with_cache(tokens)`` on the bridge.
             layer_idx: Block index for this linear_attn layer.
 
         Returns:
@@ -568,6 +593,88 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
         # M[i,j] = qk[i,j] * beta[j] * L[i,j]
         beta_col = beta.permute(0, 2, 1)[:, :, None, :]
         return qk * beta_col * L
+
+    def compute_recall_weights(
+        self,
+        cache: ActivationCache,
+        layer_idx: int,
+    ) -> RecallWeights:
+        """Exact recall weights of the gated delta rule, erase term included.
+
+        Unlike ``compute_effective_attention``, the weights reproduce the
+        recurrence output: ``o_t = sum_s W[t, s] v_s``. Unrolling
+        ``S_t = exp(g_t) (I - beta_t k_t k_t^T) S_{t-1} + beta_t k_t v_t^T``
+        backward from ``o_t = S_t^T q_t`` gives, with ``r = q_t`` at ``s = t``::
+
+            W[t, s] = beta_s (k_s . r)
+            r      <- exp(g_s) (r - W[t, s] k_s)      then s <- s - 1
+
+        Query and key are normalized and scaled with the same formula, epsilon
+        and scale as ``compute_ssm_state``, recomputed in float64, and returned
+        so callers can store them. They match what the fp32 kernel read to fp32
+        rounding (see :class:`RecallWeights`). Computed in float64 from the
+        cached hooks; no ``forward()`` re-run.
+
+        Requires the interior hooks, which fire on the hooked prefill path
+        (``run_with_cache(tokens)``) but not on decode steps from cached state.
+
+        Args:
+            cache: ActivationCache from ``run_with_cache`` on the bridge.
+            layer_idx: Block index for this linear_attn layer.
+
+        Returns:
+            :class:`RecallWeights` with ``weights`` ``[batch, n_v_heads, target,
+            source]`` and the query and key ``[batch, seq, n_v_heads, head_k_dim]``.
+
+        Cost is O(batch * n_v_heads * seq^2 * head_k_dim) over a Python loop of
+        ``seq`` steps; use on short sequences. ``weights`` alone takes
+        ``8 * batch * n_v_heads * seq^2`` bytes (float64), e.g. 512 MiB at
+        batch 1, 16 value heads and 2048 tokens. The loop adds a few
+        ``[batch, n_v_heads, seq, head_k_dim]`` float64 temporaries.
+        """
+        prefix = f"blocks.{layer_idx}.linear_attn"
+        q_key = f"{prefix}.hook_q"
+        k_key = f"{prefix}.hook_k"
+        beta_key = f"{prefix}.hook_beta"
+        decay_key = f"{prefix}.hook_log_decay"
+
+        for hook_name in (q_key, k_key, beta_key, decay_key):
+            if hook_name not in cache:
+                raise RuntimeError(
+                    f"compute_recall_weights needs {hook_name!r} in cache. "
+                    "Run run_with_cache() on the bridge first."
+                )
+
+        query = cache[q_key].double()  # [batch, seq, n_k_heads, head_k_dim]
+        key = cache[k_key].double()
+        beta = cache[beta_key].double()  # [batch, seq, n_v_heads]
+        g = cache[decay_key].double()  # [batch, seq, n_v_heads]
+
+        # GQA expansion to n_v_heads, as in the hooked forward.
+        n_v = beta.shape[-1]
+        if query.shape[2] < n_v:
+            repeat = n_v // query.shape[2]
+            query = query.repeat_interleave(repeat, dim=2)
+            key = key.repeat_interleave(repeat, dim=2)
+        query = self._l2norm(query) * (query.shape[-1] ** -0.5)
+        key = self._l2norm(key)
+
+        batch, seq_len, n_heads, _ = query.shape
+        keys = key.transpose(1, 2)  # [batch, n_v, source, k_dim]
+        betas = beta.transpose(1, 2)  # [batch, n_v, source]
+        decays = g.transpose(1, 2).exp()
+        # What each target's query still reads, unrolled back to the current source.
+        read = query.transpose(1, 2).clone()  # [batch, n_v, target, k_dim]
+        weights = query.new_zeros(batch, n_heads, seq_len, seq_len)
+        targets = torch.arange(seq_len, device=query.device)
+        for source in range(seq_len - 1, -1, -1):
+            k_s = keys[:, :, source, None, :]  # [batch, n_v, 1, k_dim]
+            weight = betas[:, :, source, None] * (read * k_s).sum(-1)  # [batch, n_v, target]
+            active = targets >= source
+            weights[:, :, :, source] = torch.where(active, weight, 0.0)
+            erased = decays[:, :, source, None, None] * (read - weight[..., None] * k_s)
+            read = torch.where(active[:, None], erased, read)
+        return RecallWeights(weights=weights, query=query, key=key)
 
 
 class SeparateProjectionGatedDeltaNetBridge(GatedDeltaNetBridge):
