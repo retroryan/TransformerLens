@@ -90,9 +90,10 @@ class OlmicroGatedDeltaNetBridge(SeparateProjectionGatedDeltaNetBridge):
 def _require_torch_path(gated_delta_net: nn.Module) -> None:
     """Raise RuntimeError unless every swappable part is the PyTorch version.
 
-    The layer must be an ``OlmicroGatedDeltaNet``. The kernels are compared by identity with the modeling module's
-    ``torch_*_gated_delta_rule`` functions, and the convolutions and output
-    norm by exact class. The error names every part that differs.
+    The layer must be an ``OlmicroGatedDeltaNet``. The kernels are compared by
+    identity with the modeling module's ``torch_*_gated_delta_rule`` functions,
+    and the convolutions and output norm by exact class. The error names every
+    part that differs, with what was found and what was expected.
     """
     layer_class = type(gated_delta_net)
     if layer_class.__name__ != "OlmicroGatedDeltaNet":
@@ -101,7 +102,8 @@ def _require_torch_path(gated_delta_net: nn.Module) -> None:
             "OlmicroGatedDeltaNet, so its PyTorch path is unknown."
         )
     modeling = sys.modules[layer_class.__module__]
-    kernels = (
+    convolution = getattr(modeling, "OlmicroShortConvolution", None)
+    parts: list[tuple[str, Any, Any]] = [
         (
             "chunk_gated_delta_rule",
             _resolve_hf_fn(
@@ -118,22 +120,43 @@ def _require_torch_path(gated_delta_net: nn.Module) -> None:
             ),
             getattr(modeling, "torch_recurrent_gated_delta_rule", None),
         ),
-    )
-    swapped = [name for name, dispatched, torch_fn in kernels if dispatched is not torch_fn]
-    convolution = getattr(modeling, "OlmicroShortConvolution", None)
-    swapped += [
-        name
-        for name in ("q_conv1d", "k_conv1d", "v_conv1d")
-        if type(getattr(gated_delta_net, name)) is not convolution
+        *(
+            (name, type(getattr(gated_delta_net, name)), convolution)
+            for name in ("q_conv1d", "k_conv1d", "v_conv1d")
+        ),
+        (
+            "o_norm",
+            type(gated_delta_net.o_norm),
+            getattr(modeling, "OlmicroRMSNormGated", None),
+        ),
     ]
-    if type(gated_delta_net.o_norm) is not getattr(modeling, "OlmicroRMSNormGated", None):
-        swapped.append("o_norm")
-    if swapped:
-        raise RuntimeError(
-            f"Olmicro recurrent layer {gated_delta_net.layer_idx} is not on the PyTorch "
-            f"path: {', '.join(swapped)} came from the fast path. Uninstall "
-            "flash-linear-attention to run it through the bridge."
+    mismatches = [
+        f"  {name}: found {_describe(found)}, expected {_describe(expected)}"
+        + (
+            " (a different object with the same name)"
+            if _describe(found) == _describe(expected)
+            else ""
         )
+        for name, found, expected in parts
+        if found is not expected
+    ]
+    if mismatches:
+        raise RuntimeError(
+            f"Olmicro recurrent layer {gated_delta_net.layer_idx} is not on the plugin's "
+            "PyTorch path:\n"
+            + "\n".join(mismatches)
+            + "\nThe likely cause is flash-linear-attention: when it is installed, the "
+            "plugin swaps these parts in at import. If it is not installed, something "
+            "replaced or wrapped them after the modeling module loaded."
+        )
+
+
+def _describe(obj: Any) -> str:
+    """Name a function or class by module and qualified name, else by repr."""
+    qualname = getattr(obj, "__qualname__", None)
+    if qualname is None:
+        return repr(obj)
+    return f"{getattr(obj, '__module__', '?')}.{qualname}"
 
 
 class OlmicroArchitectureAdapter(ArchitectureAdapter):

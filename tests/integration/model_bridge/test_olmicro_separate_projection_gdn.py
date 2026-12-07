@@ -11,6 +11,7 @@ tests skip when the plugin is absent.
 """
 
 import copy
+import functools
 import inspect
 import sys
 
@@ -344,7 +345,9 @@ class TestFastPathRefused:
     def test_swapped_part_is_refused(self, part):
         hf = _tiny_hf_model()
         self._swap(hf, part)
-        with pytest.raises(RuntimeError, match=f"not on the PyTorch path: {part} came"):
+        with pytest.raises(
+            RuntimeError, match=f"not on the plugin's PyTorch path:\n  {part}: found"
+        ):
             _bridge(hf)
 
     def test_error_names_every_swapped_part(self):
@@ -352,8 +355,27 @@ class TestFastPathRefused:
         parts = ["chunk_gated_delta_rule", "recurrent_gated_delta_rule", "q_conv1d", "o_norm"]
         for part in parts:
             self._swap(hf, part)
-        with pytest.raises(RuntimeError, match=", ".join(parts)):
+        with pytest.raises(RuntimeError) as refused:
             _bridge(hf)
+        named = [line.split(":")[0].strip() for line in str(refused.value).splitlines()[1:-1]]
+        assert named == parts
+
+    def test_error_names_found_and_expected_and_fla_only_as_likely_cause(self):
+        """A wrapped torch kernel is refused, without claiming FLA is installed."""
+        hf = _tiny_hf_model()
+        layer = hf.model.layers[0].linear_attn
+        layer.chunk_gated_delta_rule = functools.partial(layer.chunk_gated_delta_rule)
+        with pytest.raises(RuntimeError) as refused:
+            _bridge(hf)
+        message = str(refused.value)
+        modeling_name = type(layer).__module__
+        assert (
+            "  chunk_gated_delta_rule: found functools.partial(<function "
+            "torch_chunk_gated_delta_rule"
+        ) in message
+        assert f"expected {modeling_name}.torch_chunk_gated_delta_rule\n" in message
+        assert "likely cause is flash-linear-attention" in message
+        assert "Uninstall" not in message
 
     def test_unknown_layer_class_is_refused(self):
         hf = _tiny_hf_model()
