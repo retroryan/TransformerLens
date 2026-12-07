@@ -14,15 +14,17 @@ the gate, so it equals the pattern times the values. ``hook_gate`` holds the
 gate logits before the sigmoid. ``o.hook_in`` holds the gated values that
 enter ``o_proj``.
 
-Linear-attention layers are delegated to HF as one opaque component, with
-input and output hooks only. Generation uses the model's own
-``OlmicroDynamicCache``.
+Linear-attention layers run through ``OlmicroGatedDeltaNetBridge``, a member
+of the split-convolution Gated DeltaNet family, which exposes the recurrence's
+interior hooks. It refuses a layer that runs any part on flash-linear-attention.
+Generation uses the model's own ``OlmicroDynamicCache``.
 """
 
 import sys
 from typing import Any
 
 import torch
+import torch.nn as nn
 
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
@@ -33,10 +35,11 @@ from transformer_lens.model_bridge.generalized_components import (
     LinearBridge,
     PositionEmbeddingsAttentionBridge,
     RMSNormalizationBridge,
+    SeparateProjectionGatedDeltaNetBridge,
     UnembeddingBridge,
 )
-from transformer_lens.model_bridge.generalized_components.base import (
-    GeneralizedComponent,
+from transformer_lens.model_bridge.generalized_components.gated_delta_net import (
+    _resolve_hf_fn,
 )
 
 
@@ -67,6 +70,70 @@ class OlmicroAttentionBridge(PositionEmbeddingsAttentionBridge):
     def _pre_gate_output(self, attn_output: torch.Tensor) -> torch.Tensor:
         """Fire ``hook_z`` on the pattern-weighted values, before the gate."""
         return self.hook_z(attn_output)
+
+
+class OlmicroGatedDeltaNetBridge(SeparateProjectionGatedDeltaNetBridge):
+    """Olmicro's GatedDeltaNet layer on the split-convolution family.
+
+    The plugin swaps four parts for flash-linear-attention's versions when that
+    library is installed: the full-sequence kernel, the single-token kernel, the
+    q/k/v short convolutions, and the gated output norm. Binding a layer checks
+    the parts the bridge dispatches to and raises RuntimeError unless every one
+    is the modeling module's own PyTorch version.
+    """
+
+    def set_original_component(self, original_component: nn.Module) -> None:
+        _require_torch_path(original_component)
+        super().set_original_component(original_component)
+
+
+def _require_torch_path(gated_delta_net: nn.Module) -> None:
+    """Raise RuntimeError unless every swappable part is the PyTorch version.
+
+    The layer must be an ``OlmicroGatedDeltaNet``. The kernels are compared by identity with the modeling module's
+    ``torch_*_gated_delta_rule`` functions, and the convolutions and output
+    norm by exact class. The error names every part that differs.
+    """
+    layer_class = type(gated_delta_net)
+    if layer_class.__name__ != "OlmicroGatedDeltaNet":
+        raise RuntimeError(
+            f"Olmicro recurrent layer is a {layer_class.__name__}, not an "
+            "OlmicroGatedDeltaNet, so its PyTorch path is unknown."
+        )
+    modeling = sys.modules[layer_class.__module__]
+    kernels = (
+        (
+            "chunk_gated_delta_rule",
+            _resolve_hf_fn(
+                gated_delta_net, "chunk_gated_delta_rule", "torch_chunk_gated_delta_rule"
+            ),
+            getattr(modeling, "torch_chunk_gated_delta_rule", None),
+        ),
+        (
+            "recurrent_gated_delta_rule",
+            _resolve_hf_fn(
+                gated_delta_net,
+                "recurrent_gated_delta_rule",
+                "torch_recurrent_gated_delta_rule",
+            ),
+            getattr(modeling, "torch_recurrent_gated_delta_rule", None),
+        ),
+    )
+    swapped = [name for name, dispatched, torch_fn in kernels if dispatched is not torch_fn]
+    convolution = getattr(modeling, "OlmicroShortConvolution", None)
+    swapped += [
+        name
+        for name in ("q_conv1d", "k_conv1d", "v_conv1d")
+        if type(getattr(gated_delta_net, name)) is not convolution
+    ]
+    if type(gated_delta_net.o_norm) is not getattr(modeling, "OlmicroRMSNormGated", None):
+        swapped.append("o_norm")
+    if swapped:
+        raise RuntimeError(
+            f"Olmicro recurrent layer {gated_delta_net.layer_idx} is not on the PyTorch "
+            f"path: {', '.join(swapped)} came from the fast path. Uninstall "
+            "flash-linear-attention to run it through the bridge."
+        )
 
 
 class OlmicroArchitectureAdapter(ArchitectureAdapter):
@@ -127,7 +194,9 @@ class OlmicroArchitectureAdapter(ArchitectureAdapter):
                         },
                         optional=True,
                     ),
-                    "linear_attn": GeneralizedComponent(name="linear_attn", optional=True),
+                    "linear_attn": OlmicroGatedDeltaNetBridge(
+                        name="linear_attn", config=self.cfg, optional=True
+                    ),
                     "mlp": self._gated_mlp(),
                 },
             ),
