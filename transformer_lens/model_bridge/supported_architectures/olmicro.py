@@ -77,9 +77,15 @@ class OlmicroGatedDeltaNetBridge(SeparateProjectionGatedDeltaNetBridge):
 
     The plugin swaps four parts for flash-linear-attention's versions when that
     library is installed: the full-sequence kernel, the single-token kernel, the
-    q/k/v short convolutions, and the gated output norm. Binding a layer checks
-    the parts the bridge dispatches to and raises RuntimeError unless every one
-    is the modeling module's own PyTorch version.
+    q/k/v short convolutions, and the gated output norm. Binding a layer raises
+    RuntimeError unless all four are the modeling module's own PyTorch versions.
+
+    The hooked pass calls the full-sequence kernel, the convolutions and the
+    norm. It never calls the single-token kernel: only a decode step from a
+    filled cache does, inside the plugin's own forward, which the bridge hands
+    the whole layer to. That kernel is refused anyway. FLA swaps all four parts
+    together, so a fast single-token kernel almost always means the library is
+    installed, and a decode step through it would leave the PyTorch path.
     """
 
     def set_original_component(self, original_component: nn.Module) -> None:
