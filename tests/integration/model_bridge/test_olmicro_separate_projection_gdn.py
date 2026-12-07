@@ -350,6 +350,26 @@ class TestFastPathRefused:
         ):
             _bridge(hf)
 
+    @pytest.mark.parametrize("kernel", ["chunk_gated_delta_rule", "recurrent_gated_delta_rule"])
+    def test_kernel_with_the_torch_name_is_refused(self, kernel):
+        """The kernels are checked by identity: a stand-in carrying the torch kernel's
+        name, module and qualified name is still refused."""
+        hf = _tiny_hf_model()
+        layer = hf.model.layers[0].linear_attn
+        torch_fn = getattr(layer, kernel)
+
+        @functools.wraps(torch_fn)
+        def stand_in(*args, **kwargs):
+            return torch_fn(*args, **kwargs)
+
+        assert stand_in.__name__ == torch_fn.__name__
+        assert stand_in.__qualname__ == torch_fn.__qualname__
+        setattr(layer, kernel, stand_in)
+        with pytest.raises(
+            RuntimeError, match=f"  {kernel}: found .*\\(a different object with the same name\\)"
+        ):
+            _bridge(hf)
+
     def test_error_names_every_swapped_part(self):
         hf = _tiny_hf_model()
         parts = ["chunk_gated_delta_rule", "recurrent_gated_delta_rule", "q_conv1d", "o_norm"]
