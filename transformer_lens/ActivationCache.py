@@ -1238,8 +1238,7 @@ class ActivationCache:
         indices = self.ssm_layers(mixer_type=mixer_type)
         if not indices:
             raise RuntimeError(
-                "No SSM mixer layers found. Use an SSM / hybrid bridge and "
-                "run_with_cache first (gated-delta-net needs use_cache=False)."
+                "No SSM mixer layers found. Use an SSM / hybrid bridge and run_with_cache first."
             )
         results: Dict[int, torch.Tensor] = {
             i: fn(cast(Any, find_ssm_mixer(bridge.blocks[i])), i) for i in indices

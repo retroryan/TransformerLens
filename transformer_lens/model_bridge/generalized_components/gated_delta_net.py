@@ -542,7 +542,7 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
           because the key-removal term is dropped.
 
         Args:
-            cache: ActivationCache from ``run_with_cache(..., use_cache=False)``.
+            cache: ActivationCache from ``run_with_cache(tokens)`` on the bridge.
             layer_idx: Block index for this linear_attn layer.
 
         Returns:
