@@ -5,7 +5,8 @@ changes a direction, not only a scale, and checks that the logits move. The
 query and key hooks fire before the kernel's L2 norm, which would erase a pure
 rescale. A hook that returns what it received must leave the logits bitwise
 unchanged. The ablation zeroes one head's write strength and checks the
-recurrence output against a float64 unroll of the delta rule.
+recurrence output against a float64 unroll of the delta rule. Each test runs
+on tiny OLMo Hybrid and tiny Olmicro models.
 
 How a write here differs from one through NeuroCarto's local recurrent hooks
 (Track A):
@@ -32,16 +33,16 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from tests.integration.model_bridge.tiny_gdn_bridges import (
+    BRIDGE_CASES,
+    tiny_gdn_bridge,
+)
 from tests.integration.model_bridge.tiny_olmo_hybrid import (
-    D_K,
     INNER_HOOKS,
     LINEAR_LAYERS,
-    N_K_HEADS,
-    N_V_HEADS,
     max_relative_error,
     prompt_tokens,
     scan_mode,
-    tiny_bridge,
 )
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge.bridge import TransformerBridge
@@ -61,9 +62,9 @@ ABLATED_POSITION = 10
 ABLATION_RELATIVE_TOLERANCE = 1e-5
 
 
-@pytest.fixture(scope="module", params=[True, False], ids=["neg_eigval", "pos_eigval"])
+@pytest.fixture(scope="module", params=BRIDGE_CASES)
 def bridge(request) -> TransformerBridge:
-    return tiny_bridge(request.param)
+    return tiny_gdn_bridge(request.param)
 
 
 @pytest.fixture(scope="module")
@@ -230,15 +231,19 @@ def test_zeroing_a_head_write_strength_matches_the_hand_computation(
         )
     clean = {name: cache[f"{prefix}.{name}"][0].double() for name in quantities}
     clean_out = cache[f"{prefix}.hook_recurrence_out"][0].double()
-    if bridge.blocks[layer].linear_attn.original_component.allow_neg_eigval:
+    hf_layer = bridge.blocks[layer].linear_attn.original_component
+    if hf_layer.allow_neg_eigval:
         # The hook holds the value the kernel uses, the sigmoid times 2.
         assert clean["hook_beta"].max() > 1.0
 
     # The query and key hooks fire before the GQA expansion, one per key head.
-    assert clean["hook_q"].shape[1] == N_K_HEADS
-    assert clean["hook_k"].shape[1] == N_K_HEADS
-    repeat = N_V_HEADS // N_K_HEADS
-    q = (_l2norm(clean["hook_q"]) * D_K**-0.5).repeat_interleave(repeat, dim=1)
+    # The model has fewer key heads than value heads, so the pin can fail.
+    n_k_heads, n_v_heads = hf_layer.num_k_heads, hf_layer.num_v_heads
+    assert n_k_heads < n_v_heads
+    assert clean["hook_q"].shape[1] == n_k_heads
+    assert clean["hook_k"].shape[1] == n_k_heads
+    repeat = n_v_heads // n_k_heads
+    q = (_l2norm(clean["hook_q"]) * hf_layer.head_k_dim**-0.5).repeat_interleave(repeat, dim=1)
     k = _l2norm(clean["hook_k"]).repeat_interleave(repeat, dim=1)
     ablated_beta = clean["hook_beta"].clone()
     ablated_beta[positions, ABLATED_HEAD] = 0.0
