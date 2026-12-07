@@ -627,7 +627,10 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
             source]`` and the query and key ``[batch, seq, n_v_heads, head_k_dim]``.
 
         Cost is O(batch * n_v_heads * seq^2 * head_k_dim) over a Python loop of
-        ``seq`` steps; use on short sequences.
+        ``seq`` steps; use on short sequences. ``weights`` alone takes
+        ``8 * batch * n_v_heads * seq^2`` bytes (float64), e.g. 512 MiB at
+        batch 1, 16 value heads and 2048 tokens. The loop adds a few
+        ``[batch, n_v_heads, seq, head_k_dim]`` float64 temporaries.
         """
         prefix = f"blocks.{layer_idx}.linear_attn"
         q_key = f"{prefix}.hook_q"
