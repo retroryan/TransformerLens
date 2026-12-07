@@ -148,12 +148,15 @@ def test_recurrence_backward_hooks_leave_the_layer_input_gradient_unchanged(
         _assert_matches(hooked[name], unhooked[name])
 
 
+@pytest.mark.parametrize("eager_scan", [False, True], ids=["kernel", "eager"])
 def test_a_recurrence_backward_hook_beside_a_forward_hook_fires(
-    bridge: TransformerBridge, tokens: torch.Tensor
+    bridge: TransformerBridge, tokens: torch.Tensor, eager_scan: bool
 ) -> None:
-    names = _inner_hook_names(LINEAR_LAYERS[-1:], eager_scan=False)
-    alone = _backward_hook_gradients(bridge, tokens, names)
-    beside = _backward_hook_gradients(bridge, tokens, names, forward_names=names)
+    # On the eager scan the names include hook_ssm_state.
+    names = _inner_hook_names(LINEAR_LAYERS[-1:], eager_scan)
+    with scan_mode(bridge, eager_scan):
+        alone = _backward_hook_gradients(bridge, tokens, names)
+        beside = _backward_hook_gradients(bridge, tokens, names, forward_names=names)
     assert sorted(beside) == sorted(names)
     for name in names:
         assert torch.equal(beside[name], alone[name]), name
