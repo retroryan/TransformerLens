@@ -27,6 +27,7 @@ from tests.integration.model_bridge.tiny_olmo_hybrid import (
     D_K,
     INNER_HOOKS,
     LINEAR_LAYERS,
+    N_K_HEADS,
     N_V_HEADS,
     max_relative_error,
     prompt_tokens,
@@ -189,7 +190,10 @@ def test_zeroing_a_head_write_strength_matches_the_hand_computation(
         # The hook holds the value the kernel uses, the sigmoid times 2.
         assert clean["hook_beta"].max() > 1.0
 
-    repeat = N_V_HEADS // clean["hook_q"].shape[1]
+    # The query and key hooks fire before the GQA expansion, one per key head.
+    assert clean["hook_q"].shape[1] == N_K_HEADS
+    assert clean["hook_k"].shape[1] == N_K_HEADS
+    repeat = N_V_HEADS // N_K_HEADS
     q = (_l2norm(clean["hook_q"]) * D_K**-0.5).repeat_interleave(repeat, dim=1)
     k = _l2norm(clean["hook_k"]).repeat_interleave(repeat, dim=1)
     ablated_beta = clean["hook_beta"].clone()
