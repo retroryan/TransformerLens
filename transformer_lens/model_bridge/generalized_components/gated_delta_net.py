@@ -32,10 +32,16 @@ class RecallWeights(NamedTuple):
 
     Attributes:
         weights: ``[batch, n_v_heads, target, source]``, zero above the diagonal.
-        query: The query the kernel reads, L2-normalized and scaled by
-            ``1/sqrt(head_k_dim)``, ``[batch, seq, n_v_heads, head_k_dim]``.
-        key: The key the kernel reads, L2-normalized,
+        query: The cached query after the kernel's normalization, recomputed in
+            float64: L2-normalized and scaled by ``1/sqrt(head_k_dim)``,
             ``[batch, seq, n_v_heads, head_k_dim]``.
+        key: The cached key after the kernel's L2 normalization, recomputed in
+            float64, ``[batch, seq, n_v_heads, head_k_dim]``.
+
+    The normalization uses the kernel's formula, epsilon (1e-6) and scale, but
+    as ``x / sqrt(sum(x^2) + eps)`` in float64, where the kernel computes
+    ``x * rsqrt(sum(x^2) + eps)`` in float32. The two agree to fp32 rounding,
+    not bit for bit.
     """
 
     weights: torch.Tensor
@@ -603,9 +609,11 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
             W[t, s] = beta_s (k_s . r)
             r      <- exp(g_s) (r - W[t, s] k_s)      then s <- s - 1
 
-        Query and key are normalized and scaled as in ``compute_ssm_state``, and
-        returned so callers can store exactly what the kernel read. Computed in
-        float64 from the cached hooks; no ``forward()`` re-run.
+        Query and key are normalized and scaled with the same formula, epsilon
+        and scale as ``compute_ssm_state``, recomputed in float64, and returned
+        so callers can store them. They match what the fp32 kernel read to fp32
+        rounding (see :class:`RecallWeights`). Computed in float64 from the
+        cached hooks; no ``forward()`` re-run.
 
         Requires the interior hooks, which fire on the hooked prefill path
         (``run_with_cache(tokens)``) but not on decode steps from cached state.
