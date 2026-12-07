@@ -99,6 +99,22 @@ def _pass_through(activation: torch.Tensor, hook: HookPoint) -> torch.Tensor:
     return activation
 
 
+def _ssm_state_hooks() -> list[str]:
+    return [f"blocks.{layer}.linear_attn.hook_ssm_state" for layer in LINEAR_LAYERS]
+
+
+def _scan_probe(fired: list[str], eager_scan: bool) -> list[tuple[str, Hook]]:
+    """On the eager scan, record each ``hook_ssm_state``, which fires there only.
+
+    The fused kernel never reaches the hook, so no probe goes on it there.
+    """
+
+    def record(activation: torch.Tensor, hook: HookPoint) -> None:
+        fired.append(hook.name)
+
+    return [(name, record) for name in _ssm_state_hooks()] if eager_scan else []
+
+
 CANARY_CASES = [
     pytest.param(name, eager_scan, id=f"{name}-{'eager' if eager_scan else 'kernel'}")
     for eager_scan in (False, True)
@@ -115,9 +131,12 @@ def test_pass_through_hooks_leave_the_logits_bitwise_unchanged(
         for layer in LINEAR_LAYERS
         for name in _writable_hooks(eager_scan)
     ]
+    scan_fires: list[str] = []
     with scan_mode(bridge, eager_scan):
         unhooked = _logits(bridge, tokens, [])
-        hooked = _logits(bridge, tokens, hooks)
+        hooked = _logits(bridge, tokens, hooks + _scan_probe(scan_fires, eager_scan))
+    if eager_scan:
+        assert scan_fires == _ssm_state_hooks()
     assert torch.equal(hooked, unhooked)
 
 
@@ -135,7 +154,14 @@ def test_a_direction_changing_write_changes_the_logits(
                 cosines.append(torch.nn.functional.cosine_similarity(activation, written, dim=-1))
                 return written
 
-            hooked = _logits(bridge, tokens, [(f"blocks.{layer}.linear_attn.{name}", write)])
+            scan_fires: list[str] = []
+            hooks = [
+                (f"blocks.{layer}.linear_attn.{name}", write),
+                *_scan_probe(scan_fires, eager_scan),
+            ]
+            hooked = _logits(bridge, tokens, hooks)
+            if eager_scan:
+                assert scan_fires == _ssm_state_hooks(), (layer, name)
             assert len(cosines) == 1, (layer, name)
             assert cosines[0].max() < MAX_COSINE_AFTER_WRITE, (layer, name)
             assert max_relative_error(hooked, unhooked) > FP32_RELATIVE_TOLERANCE, (layer, name)
