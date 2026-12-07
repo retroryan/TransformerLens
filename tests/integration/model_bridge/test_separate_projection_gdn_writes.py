@@ -7,15 +7,24 @@ rescale. A hook that returns what it received must leave the logits bitwise
 unchanged. The ablation zeroes one head's write strength and checks the
 recurrence output against a float64 unroll of the delta rule.
 
-What a write means here: ``hook_q`` and ``hook_k`` hold the convolved query
-and key before the kernel's L2 norm and before the GQA expansion, so the
-kernel reads ``l2norm(written)`` and scales the query by ``1/sqrt(head_k_dim)``
-itself. A write changes only the direction the kernel reads; its norm is
-discarded. NeuroCarto's local recurrent hooks (Track A) hold the normalized,
-scaled query and key the kernel reads, so a write there sets the read value
-directly, norm included. The same tensor written to both places therefore
-gives different results. ``hook_beta`` means the same in both: the write
-strength the kernel uses, times 2 when ``allow_neg_eigval`` is set.
+How a write here differs from one through NeuroCarto's local recurrent hooks
+(Track A):
+
+- ``hook_q`` and ``hook_k`` hold the convolved query and key before the
+  kernel's L2 norm. The kernel reads ``x * rsqrt(|x|^2 + 1e-6)`` of the written
+  value and scales the query by ``1/sqrt(head_k_dim)`` itself. A write's norm
+  is discarded only while ``|x|^2`` is far above the 1e-6 epsilon; a write
+  that shrinks it toward the epsilon also shrinks what the kernel reads.
+  Track A's ``q`` is the L2-normalized query scaled by ``1/sqrt(d_k)`` and its
+  ``k`` the L2-normalized key, and the kernel reads a write there as is.
+- ``hook_q`` and ``hook_k`` fire before the GQA expansion, one entry per key
+  head, so a write to one key head moves ``n_v_heads / n_k_heads`` value
+  heads. Track A's query and key are already repeated per value head.
+- Every bridge hook is writable. Track A's hooks are read-only and take a
+  write only inside ``writable_recurrent_hooks``.
+- The bridge's decay hook is ``hook_log_decay``; Track A's is ``hook_g``.
+  Both hold the log decay. ``hook_beta`` means the same in both: the write
+  strength the kernel uses, times 2 when ``allow_neg_eigval`` is set.
 """
 
 from collections.abc import Callable
