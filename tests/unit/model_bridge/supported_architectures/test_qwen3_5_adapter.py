@@ -782,16 +782,19 @@ class TestQwen3_5GatedDeltaNetEffectiveAttention:
         L = torch.where(mask[None, None], torch.exp(L_log), torch.zeros_like(L_log))
         return qk * beta.permute(0, 2, 1)[:, :, None, :] * L
 
-    def test_requires_use_cache_false(self, bridge):
-        """Default cache path omits interior hooks -> compute_effective_attention raises."""
+    def test_default_cache_path_matches_use_cache_false(self, bridge):
+        """A prefill into an empty cache runs hooked, so compute_effective_attention works on it."""
         import torch
 
         tokens = torch.randint(0, 512, (1, self.SEQ_LEN))
         with torch.no_grad():
-            _, cache = bridge.run_with_cache(tokens)  # default: cache allocated
+            _, default_cache = bridge.run_with_cache(tokens)  # default: cache allocated
+            _, uncached = bridge.run_with_cache(tokens, use_cache=False)
         mixer = bridge.blocks[self.LINEAR_LAYER].linear_attn
-        with pytest.raises(RuntimeError, match="in cache"):
-            mixer.compute_effective_attention(cache, layer_idx=self.LINEAR_LAYER)
+        assert torch.equal(
+            mixer.compute_effective_attention(default_cache, layer_idx=self.LINEAR_LAYER),
+            mixer.compute_effective_attention(uncached, layer_idx=self.LINEAR_LAYER),
+        )
 
     def test_shape_causal_finite(self, bridge, cache):
         import torch
@@ -898,16 +901,19 @@ class TestQwen3_5GatedDeltaNetState:
             outs.append((state * q[:, t][:, :, :, None]).sum(-2))
         return torch.stack(states, 1), torch.stack(outs, 1)
 
-    def test_requires_use_cache_false(self, bridge):
-        """Default cache path omits interior hooks -> compute_ssm_state raises."""
+    def test_default_cache_path_matches_use_cache_false(self, bridge):
+        """A prefill into an empty cache runs hooked, so compute_ssm_state works on it."""
         import torch
 
         tokens = torch.randint(0, 512, (1, self.SEQ_LEN))
         with torch.no_grad():
-            _, cache = bridge.run_with_cache(tokens)  # default: cache allocated
+            _, default_cache = bridge.run_with_cache(tokens)  # default: cache allocated
+            _, uncached = bridge.run_with_cache(tokens, use_cache=False)
         mixer = bridge.blocks[self.LINEAR_LAYER].linear_attn
-        with pytest.raises(RuntimeError, match="in cache"):
-            mixer.compute_ssm_state(cache, layer_idx=self.LINEAR_LAYER)
+        assert torch.equal(
+            mixer.compute_ssm_state(default_cache, layer_idx=self.LINEAR_LAYER),
+            mixer.compute_ssm_state(uncached, layer_idx=self.LINEAR_LAYER),
+        )
 
     def test_state_shape(self, bridge, cache):
         mixer = bridge.blocks[self.LINEAR_LAYER].linear_attn

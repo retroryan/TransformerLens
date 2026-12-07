@@ -5,9 +5,8 @@ alternating layer types — OLMo2-style full-attention layers (post-norms
 in the residual, full-width QK-norm, NoPE mode when position embeddings
 are withheld) and GatedDeltaNet linear-attention layers (pre-norm, with
 separate q/k/v short convolutions). Attention stays HF-native; the
-OlmoHybrid GatedDeltaNet variant differs from Qwen3Next's (separate
-q/k/v conv states), so it is delegated opaquely rather than through
-GatedDeltaNetBridge's reimplementation. Generation uses the model's own
+linear-attention layers run through SeparateProjectionGatedDeltaNetBridge, which
+exposes the GatedDeltaNet interior hooks. Generation uses the model's own
 OlmoHybridDynamicCache.
 """
 
@@ -22,10 +21,8 @@ from transformer_lens.model_bridge.generalized_components import (
     EmbeddingBridge,
     LinearBridge,
     RMSNormalizationBridge,
+    SeparateProjectionGatedDeltaNetBridge,
     UnembeddingBridge,
-)
-from transformer_lens.model_bridge.generalized_components.base import (
-    GeneralizedComponent,
 )
 
 
@@ -111,7 +108,9 @@ class OlmoHybridArchitectureAdapter(ArchitectureAdapter):
                         requires_attention_mask=True,
                         optional=True,
                     ),
-                    "linear_attn": GeneralizedComponent(name="linear_attn", optional=True),
+                    "linear_attn": SeparateProjectionGatedDeltaNetBridge(
+                        name="linear_attn", config=self.cfg, optional=True
+                    ),
                     "mlp": self._gated_mlp(),
                 },
             ),

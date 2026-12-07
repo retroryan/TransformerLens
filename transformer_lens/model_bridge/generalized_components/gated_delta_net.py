@@ -1,9 +1,11 @@
-"""GatedDeltaNet bridge for Qwen3.5/Qwen3Next linear-attention layers.
+"""GatedDeltaNet bridges for Qwen3.5/Qwen3Next and separate-projection linear attention.
 
-Reimplements forward (prefill only) to expose mech-interp-relevant intermediate
-states. Falls back to HF native forward during autoregressive generation where
-cache state management is required.
+Reimplements forward to expose mech-interp-relevant intermediate states. A
+prefill into an empty cache runs hooked and writes the conv and recurrent states
+back; once the cache holds a layer's state (decode steps), that layer falls back
+to HF's native forward.
 """
+import inspect
 import sys
 from typing import Any, Dict, Optional
 
@@ -41,6 +43,29 @@ def _resolve_hf_fn(hf: torch.nn.Module, instance_attr: str, module_attr: str) ->
     return fn
 
 
+def _cache_from_kwargs(kwargs: Dict[str, Any]) -> Any:
+    """The HF cache: ``cache`` on transformers >= 5.24, ``cache_params`` before."""
+    cache = kwargs.get("cache")
+    return cache if cache is not None else kwargs.get("cache_params")
+
+
+def _write_prefill_conv_state(
+    cache: Any, mixed_qkv: torch.Tensor, layer_idx: int, conv_kernel_size: int
+) -> torch.Tensor:
+    """Store a prefill's conv state in a linear-attention ``DynamicCache``.
+
+    Returns the conv input HF uses: transformers >= 5.15 has the cache left-pad
+    short prefills and return the padded tensor; earlier versions store a padded
+    copy and convolve the raw input.
+    """
+    layer_update = type(cache.layers[layer_idx]).update_conv_state
+    if "conv_kernel_size" in inspect.signature(layer_update).parameters:
+        return cache.update_conv_state(mixed_qkv, layer_idx, conv_kernel_size=conv_kernel_size)
+    padded = F.pad(mixed_qkv, (conv_kernel_size - mixed_qkv.shape[-1], 0))
+    cache.update_conv_state(padded, layer_idx)
+    return mixed_qkv
+
+
 class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
     """Bridge for GatedDeltaNet linear-attention with full hook decomposition.
 
@@ -55,7 +80,8 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
         hook_k: K after conv [batch, seq, n_k_heads, head_k_dim]
         hook_v: V after conv [batch, seq, n_v_heads, head_v_dim]
         hook_beta_logit: pre-sigmoid write gate logit, per v-head [batch, seq, n_v_heads]
-        hook_beta: write strength sigmoid(b), per v-head [batch, seq, n_v_heads]
+        hook_beta: write strength the kernel consumes, per v-head [batch, seq, n_v_heads]:
+            sigmoid(b), times 2 in the separate-projection family when allow_neg_eigval is set
         hook_log_decay: log-space decay g (NEGATIVE; multiplicative decay = exp(g)),
             per v-head [batch, seq, n_v_heads]
         hook_recurrence_out: output of linear recurrence [batch, seq, n_v_heads, head_v_dim]
@@ -67,8 +93,9 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
             propagates through the scan.
         hook_out: final output to residual stream [batch, seq, d_model]
 
-    During generation (a cache passed as `cache`, or `cache_params` before
-    transformers 5.24), only hook_in/hook_out fire.
+    Once the cache (passed as ``cache``, or ``cache_params`` before transformers
+    5.24) holds this layer's state, i.e. on decode steps, only hook_in/hook_out
+    fire. A prefill into an empty cache runs hooked and writes the states back.
 
     Property aliases:
         W_in_proj_qkvz, W_in_proj_ba, W_out_proj, A_log, dt_bias
@@ -126,13 +153,15 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
         if self.original_component is None:
             raise RuntimeError(f"Original component not set for {self.name}.")
 
-        # transformers >= 5.24 passes the cache as `cache`, earlier versions as `cache_params`.
-        if kwargs.get("cache") is not None or kwargs.get("cache_params") is not None:
+        # Dispatch on whether the cache holds state, not on whether one was passed:
+        # a prefill into an empty cache runs hooked and writes the states back.
+        cache = _cache_from_kwargs(kwargs)
+        if cache is not None and self._cache_holds_state(cache):
             return self._native_forward(*args, **kwargs)
         return self._hooked_forward(*args, **kwargs)
 
     def _native_forward(self, *args: Any, **kwargs: Any) -> Any:
-        """Delegate to HF with hook_in/hook_out only (generation path)."""
+        """Delegate to HF with hook_in/hook_out only (decode from cached state)."""
         assert self.original_component is not None
         if "hidden_states" in kwargs:
             kwargs["hidden_states"] = self.hook_in(kwargs["hidden_states"])
@@ -160,6 +189,7 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
             hidden_states = args[0]
         else:
             raise ValueError("Could not find hidden_states")
+        cache = _cache_from_kwargs(kwargs)
 
         attention_mask = kwargs.get("attention_mask")
         if attention_mask is not None:
@@ -167,63 +197,14 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
             hidden_states = hidden_states * attention_mask.unsqueeze(-1)
 
         hidden_states = self.hook_in(hidden_states)
-        batch_size, seq_len, _ = hidden_states.shape
-
-        # --- Projections (two layouts: fused vs split) ---
-        if hasattr(hf, "in_proj_qkvz"):
-            # Qwen3Next: fused Q+K+V+Z projection, fused beta+alpha
-            projected_qkvz = hf.in_proj_qkvz(hidden_states)
-            projected_ba = hf.in_proj_ba(hidden_states)
-            query, key, value, z, b, a = hf.fix_query_key_value_ordering(
-                projected_qkvz, projected_ba
-            )
-        else:
-            # Qwen3.5: separate projections (in_proj_qkv, in_proj_z, in_proj_b, in_proj_a)
-            mixed_qkv_flat = hf.in_proj_qkv(hidden_states)
-            z = hf.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, hf.head_v_dim)
-            b = hf.in_proj_b(hidden_states)
-            a = hf.in_proj_a(hidden_states)
-            # Split QKV and reshape to per-head for pre-conv hooks
-            q_flat, k_flat, v_flat = torch.split(
-                mixed_qkv_flat, [hf.key_dim, hf.key_dim, hf.value_dim], dim=-1
-            )
-            query = q_flat.reshape(batch_size, seq_len, -1, hf.head_k_dim)
-            key = k_flat.reshape(batch_size, seq_len, -1, hf.head_k_dim)
-            value = v_flat.reshape(batch_size, seq_len, -1, hf.head_v_dim)
+        query, key, value, z, b, a = self._project(hf, hidden_states)
 
         # --- Pre-conv hooks (per-head shape, before conv mixes positions) ---
         query = self.hook_q_pre_conv(query)
         key = self.hook_k_pre_conv(key)
         value = self.hook_v_pre_conv(value)
 
-        # Flatten for conv
-        query, key, value = (x.reshape(x.shape[0], x.shape[1], -1) for x in (query, key, value))
-
-        # --- Causal Convolution ---
-        mixed_qkv = torch.cat((query, key, value), dim=-1).transpose(1, 2)
-        # None only on transformers < 5.15 without the causal-conv1d kernel.
-        # Positional: the >= 5.15 signature takes no x=/seq_idx=.
-        causal_conv1d_fn = _resolve_hf_fn(hf, "causal_conv1d_fn", "causal_conv1d_fn")
-        if causal_conv1d_fn is not None:
-            mixed_qkv = causal_conv1d_fn(
-                mixed_qkv,
-                hf.conv1d.weight.squeeze(1),
-                hf.conv1d.bias,
-                activation=hf.activation,
-            )
-        else:
-            mixed_qkv = F.silu(hf.conv1d(mixed_qkv)[:, :, :seq_len])
-        mixed_qkv = mixed_qkv.transpose(1, 2)
-
-        # Split post-conv into per-head Q, K, V
-        query, key, value = torch.split(
-            mixed_qkv,
-            [hf.key_dim, hf.key_dim, hf.value_dim],
-            dim=-1,
-        )
-        query = query.reshape(batch_size, seq_len, -1, hf.head_k_dim)
-        key = key.reshape(batch_size, seq_len, -1, hf.head_k_dim)
-        value = value.reshape(batch_size, seq_len, -1, hf.head_v_dim)
+        query, key, value = self._short_conv(hf, query, key, value, cache)
 
         # --- Post-conv hooks (pre-GQA-expansion, pre-recurrence) ---
         query = self.hook_q(query)
@@ -232,7 +213,7 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
 
         # --- Gate parameters (per v-head) ---
         b = self.hook_beta_logit(b)
-        beta = self.hook_beta(b.sigmoid())
+        beta = self.hook_beta(self._write_strength(hf, b))
 
         # g is log-space decay (NEGATIVE); multiplicative decay = exp(g)
         g = -hf.A_log.float().exp() * F.softplus(a.float() + hf.dt_bias)
@@ -248,36 +229,118 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
         # Default: HF's opaque fused kernel. eager_scan: a Python delta-rule scan
         # that fires hook_ssm_state so the state trajectory can be intervened on.
         if self.eager_scan:
-            _, core_out = self._gated_delta_scan(query, key, value, g, beta, fire_hook=True)
+            state_traj, core_out = self._gated_delta_scan(
+                query, key, value, g, beta, fire_hook=True
+            )
             core_out = core_out.to(value.dtype)
+            final_state = state_traj[:, -1]
         else:
             chunk_gated_delta_rule = _resolve_hf_fn(
                 hf, "chunk_gated_delta_rule", "torch_chunk_gated_delta_rule"
             )
-            core_out, _ = chunk_gated_delta_rule(
+            core_out, final_state = chunk_gated_delta_rule(
                 query,
                 key,
                 value,
                 g=g,
                 beta=beta,
                 initial_state=None,
-                output_final_state=False,
+                output_final_state=cache is not None,
                 use_qk_l2norm_in_kernel=True,
             )
+        if cache is not None:
+            self._store_recurrent_state(hf, cache, final_state)
         core_out = self.hook_recurrence_out(core_out)
 
-        # --- Gated RMSNorm: norm(core_out) * silu(z) ---
         z = self.hook_gate_input(z)
-        z_shape = z.shape
-        core_out = hf.norm(
-            core_out.reshape(-1, core_out.shape[-1]),
-            z.reshape(-1, z.shape[-1]),
-        )
-        core_out = core_out.reshape(z_shape).reshape(batch_size, seq_len, -1)
-
-        # --- Output projection ---
-        output = hf.out_proj(core_out)
+        output = self._output(hf, core_out, z)
         return self.hook_out(output)
+
+    def _project(self, hf: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Input projections as per-head ``(query, key, value, z, b, a)``.
+
+        query/key ``[batch, seq, n_k_heads, head_k_dim]``, value/z ``[batch, seq,
+        n_v_heads, head_v_dim]``, b/a ``[batch, seq, n_v_heads]``.
+        """
+        batch_size, seq_len, _ = hidden_states.shape
+        if hasattr(hf, "in_proj_qkvz"):
+            # Qwen3Next: fused Q+K+V+Z projection, fused beta+alpha
+            projected_qkvz = hf.in_proj_qkvz(hidden_states)
+            projected_ba = hf.in_proj_ba(hidden_states)
+            return tuple(hf.fix_query_key_value_ordering(projected_qkvz, projected_ba))
+        # Qwen3.5: separate projections (in_proj_qkv, in_proj_z, in_proj_b, in_proj_a)
+        mixed_qkv_flat = hf.in_proj_qkv(hidden_states)
+        z = hf.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, hf.head_v_dim)
+        b = hf.in_proj_b(hidden_states)
+        a = hf.in_proj_a(hidden_states)
+        q_flat, k_flat, v_flat = torch.split(
+            mixed_qkv_flat, [hf.key_dim, hf.key_dim, hf.value_dim], dim=-1
+        )
+        query = q_flat.reshape(batch_size, seq_len, -1, hf.head_k_dim)
+        key = k_flat.reshape(batch_size, seq_len, -1, hf.head_k_dim)
+        value = v_flat.reshape(batch_size, seq_len, -1, hf.head_v_dim)
+        return query, key, value, z, b, a
+
+    def _short_conv(
+        self,
+        hf: Any,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        cache: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Causal short convolution over Q/K/V; writes the conv state to ``cache``.
+
+        One depthwise ``hf.conv1d`` over the concatenated channels. Inputs and
+        outputs are per-head.
+        """
+        batch_size, seq_len = query.shape[:2]
+        mixed_qkv = torch.cat(
+            [x.reshape(batch_size, seq_len, -1) for x in (query, key, value)], dim=-1
+        ).transpose(1, 2)
+        if cache is not None:
+            mixed_qkv = _write_prefill_conv_state(
+                cache, mixed_qkv, hf.layer_idx, hf.conv_kernel_size
+            )
+        # None only on transformers < 5.15 without the causal-conv1d kernel.
+        # Positional: the >= 5.15 signature takes no x=/seq_idx=.
+        causal_conv1d_fn = _resolve_hf_fn(hf, "causal_conv1d_fn", "causal_conv1d_fn")
+        if causal_conv1d_fn is not None:
+            mixed_qkv = causal_conv1d_fn(
+                mixed_qkv,
+                hf.conv1d.weight.squeeze(1),
+                hf.conv1d.bias,
+                activation=hf.activation,
+            )
+        else:
+            mixed_qkv = F.silu(hf.conv1d(mixed_qkv)[:, :, : mixed_qkv.shape[-1]])
+        # The >= 5.15 cache left-pads short prefills; HF keeps the last seq_len steps.
+        mixed_qkv = mixed_qkv[:, :, -seq_len:].transpose(1, 2)
+
+        query, key, value = torch.split(mixed_qkv, [hf.key_dim, hf.key_dim, hf.value_dim], dim=-1)
+        query = query.reshape(batch_size, seq_len, -1, hf.head_k_dim)
+        key = key.reshape(batch_size, seq_len, -1, hf.head_k_dim)
+        value = value.reshape(batch_size, seq_len, -1, hf.head_v_dim)
+        return query, key, value
+
+    def _write_strength(self, hf: Any, b: torch.Tensor) -> torch.Tensor:
+        """Write strength the kernel consumes, from the pre-sigmoid logit."""
+        return b.sigmoid()
+
+    def _output(self, hf: Any, core_out: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        """Gated RMSNorm ``norm(core_out) * silu(z)``, then the output projection."""
+        batch_size, seq_len = core_out.shape[:2]
+        normed = hf.norm(core_out.reshape(-1, core_out.shape[-1]), z.reshape(-1, z.shape[-1]))
+        return hf.out_proj(normed.reshape(z.shape).reshape(batch_size, seq_len, -1))
+
+    def _cache_holds_state(self, cache: Any) -> bool:
+        """True once this layer's conv/recurrent state is in ``cache`` (decode)."""
+        assert self.original_component is not None
+        return bool(cache.has_previous_state(self.original_component.layer_idx))
+
+    def _store_recurrent_state(self, hf: Any, cache: Any, state: torch.Tensor) -> None:
+        """Write the prefill's final recurrent state to ``cache``."""
+        cache.update_recurrent_state(state, hf.layer_idx)
 
     @staticmethod
     def _l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -363,8 +426,8 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
         full delta rule, key-removal included), unlike ``compute_effective_attention``
         which is a gated-linear-attention heuristic that drops key removal.
 
-        Requires the interior hooks, which fire only on the hooked prefill path:
-        call ``run_with_cache(tokens, use_cache=False)`` so ``cache_params`` is None.
+        Requires the interior hooks, which fire on the hooked prefill path
+        (``run_with_cache(tokens)``) but not on decode steps from cached state.
 
         On padded batches the cached hooks are unmasked, so ``S`` is exact only at
         non-pad positions; pad-position state is out of contract.
@@ -431,10 +494,9 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
 
         so ``M`` is an interpretability heuristic, not a faithful output decomposition.
 
-        Requires the interior hooks (hook_q/k/beta/log_decay), which fire only on
-        the hooked prefill path: call ``run_with_cache(tokens, use_cache=False)``
-        so ``cache_params`` is None. The default cached path exposes only
-        hook_in/hook_out and this method then raises.
+        Requires the interior hooks (hook_q/k/beta/log_decay), which fire on the
+        hooked prefill path (``run_with_cache(tokens)``). Decode steps from cached
+        state expose only hook_in/hook_out and this method then raises.
 
         **Measured divergence (tiny random-init test fixture, seed-stable):**
 
@@ -499,3 +561,99 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
         # M[i,j] = qk[i,j] * beta[j] * L[i,j]
         beta_col = beta.permute(0, 2, 1)[:, :, None, :]
         return qk * beta_col * L
+
+
+class SeparateProjectionGatedDeltaNetBridge(GatedDeltaNetBridge):
+    """GatedDeltaNet with separate projections and per-stream short convolutions.
+
+    The OLMo Hybrid layout: separate ``q_proj``/``k_proj``/``v_proj``/``a_proj``/
+    ``b_proj``/``g_proj``, a short convolution per Q/K/V stream
+    (``q_conv1d``/``k_conv1d``/``v_conv1d``), a write strength doubled when
+    ``allow_neg_eigval`` is set, and ``o_norm``/``o_proj`` on the output. The
+    convolutions and the output norm are the model's own submodules.
+
+    transformers >= 5.15 fuses OLMo Hybrid's three convolutions into one
+    ``conv1d`` over the concatenated streams; that layout takes the base
+    class's fused convolution and cache handling.
+
+    Hooks match :class:`GatedDeltaNetBridge`; ``hook_beta`` holds the doubled
+    write strength when ``allow_neg_eigval`` is set.
+
+    Property aliases:
+        W_q_proj, W_k_proj, W_v_proj, W_a_proj, W_b_proj, W_g_proj, W_o_proj,
+        A_log, dt_bias
+    """
+
+    property_aliases = {
+        "W_q_proj": "q_proj.weight",
+        "W_k_proj": "k_proj.weight",
+        "W_v_proj": "v_proj.weight",
+        "W_a_proj": "a_proj.weight",
+        "W_b_proj": "b_proj.weight",
+        "W_g_proj": "g_proj.weight",
+        "W_o_proj": "o_proj.weight",
+        "A_log": "A_log",
+        "dt_bias": "dt_bias",
+    }
+
+    def _project(self, hf: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        batch_size, seq_len, _ = hidden_states.shape
+        query = hf.q_proj(hidden_states).reshape(batch_size, seq_len, -1, hf.head_k_dim)
+        key = hf.k_proj(hidden_states).reshape(batch_size, seq_len, -1, hf.head_k_dim)
+        value = hf.v_proj(hidden_states).reshape(batch_size, seq_len, -1, hf.head_v_dim)
+        z = hf.g_proj(hidden_states).reshape(batch_size, seq_len, -1, hf.head_v_dim)
+        return query, key, value, z, hf.b_proj(hidden_states), hf.a_proj(hidden_states)
+
+    def _short_conv(
+        self,
+        hf: Any,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        cache: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if not hasattr(hf, "q_conv1d"):
+            return super()._short_conv(hf, query, key, value, cache)
+        batch_size, seq_len = query.shape[:2]
+        outputs = []
+        conv_states = []
+        for stream, conv in ((query, hf.q_conv1d), (key, hf.k_conv1d), (value, hf.v_conv1d)):
+            # Hooked only before this layer has state, so there is no conv context.
+            out, conv_state = conv(
+                stream.reshape(batch_size, seq_len, -1),
+                cache=None,
+                use_precomputed=False,
+                output_final_state=cache is not None,
+            )
+            outputs.append(out.reshape(stream.shape))
+            conv_states.append(conv_state)
+        if cache is not None:
+            cache.conv_states_q[hf.layer_idx] = conv_states[0]
+            cache.conv_states_k[hf.layer_idx] = conv_states[1]
+            cache.conv_states_v[hf.layer_idx] = conv_states[2]
+        return outputs[0], outputs[1], outputs[2]
+
+    def _write_strength(self, hf: Any, b: torch.Tensor) -> torch.Tensor:
+        beta = b.sigmoid()
+        if hf.allow_neg_eigval:
+            beta = beta * 2.0
+        return beta
+
+    def _output(self, hf: Any, core_out: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        batch_size, seq_len = core_out.shape[:2]
+        normed = hf.o_norm(core_out.reshape(-1, hf.head_v_dim), z.reshape(-1, hf.head_v_dim))
+        return hf.o_proj(normed.reshape(batch_size, seq_len, -1))
+
+    def _cache_holds_state(self, cache: Any) -> bool:
+        # The split layout's own cache keeps per-layer q/k/v conv states.
+        split_conv_states = getattr(cache, "conv_states_q", None)
+        if split_conv_states is None:
+            return super()._cache_holds_state(cache)
+        assert self.original_component is not None
+        return split_conv_states[self.original_component.layer_idx] is not None
+
+    def _store_recurrent_state(self, hf: Any, cache: Any, state: torch.Tensor) -> None:
+        if getattr(cache, "conv_states_q", None) is None:
+            super()._store_recurrent_state(hf, cache, state)
+            return
+        cache.recurrent_states[hf.layer_idx] = state
