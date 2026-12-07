@@ -203,6 +203,19 @@ def test_hook_beta_is_kernel_write_strength(models):
         assert torch.equal(component._write_strength(hf_layer, logit), expected)
 
 
+def test_hook_beta_fires_after_neg_eigval_scaling(tokens):
+    bridge = _bridge(_tiny_hf_model(allow_neg_eigval=True))
+    with torch.no_grad():
+        _, cache = bridge.run_with_cache(tokens)
+        for i in LINEAR_LAYERS:
+            hf_layer = bridge.blocks[i].linear_attn.original_component
+            x = cache[f"blocks.{i}.linear_attn.hook_in"]
+            beta = cache[f"blocks.{i}.linear_attn.hook_beta"]
+            assert torch.equal(beta, 2 * hf_layer.b_proj(x).sigmoid())
+            # Above one only if the hook sees the doubled value, not sigmoid(b).
+            assert beta.max() > 1
+
+
 def test_inner_hooks_fire_on_default_cached_prompt_pass(models, tokens):
     bridge, reference = models
     assert reference.config.use_cache
