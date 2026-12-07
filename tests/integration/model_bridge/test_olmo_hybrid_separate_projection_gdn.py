@@ -185,6 +185,21 @@ def test_hooked_forward_is_bit_exact(models, layer_idx):
     assert torch.equal(actual, expected)
 
 
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("layer_idx", LINEAR_LAYERS)
+def test_left_padded_prompt_is_bit_exact(models, layer_idx, batch):
+    # transformers < 5.15 skips the padding mask for batch 1; later versions always apply it.
+    bridge, reference = models
+    torch.manual_seed(7)
+    x = torch.randn(batch, 7, D_MODEL)
+    mask = torch.ones(batch, 7, dtype=torch.long)
+    mask[0, :3] = 0
+    with torch.no_grad():
+        expected = reference.model.layers[layer_idx].linear_attn(x, attention_mask=mask)
+        actual = bridge.blocks[layer_idx].linear_attn(x, attention_mask=mask)
+    assert torch.equal(actual, expected)
+
+
 def test_hook_beta_is_kernel_write_strength(models):
     bridge, reference = models
     component = bridge.blocks[0].linear_attn

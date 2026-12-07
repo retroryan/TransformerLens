@@ -193,8 +193,14 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
 
         attention_mask = kwargs.get("attention_mask")
         if attention_mask is not None:
-            # Inline masking — avoids hard dependency on qwen3_next module
-            hidden_states = hidden_states * attention_mask.unsqueeze(-1)
+            # HF's own helper: transformers < 5.15 leaves batch-1 inputs unmasked.
+            apply_mask = getattr(
+                sys.modules[type(hf).__module__], "apply_mask_to_padding_states", None
+            )
+            if apply_mask is not None:
+                hidden_states = apply_mask(hidden_states, attention_mask)
+            else:
+                hidden_states = hidden_states * attention_mask.unsqueeze(-1)
 
         hidden_states = self.hook_in(hidden_states)
         query, key, value, z, b, a = self._project(hf, hidden_states)
