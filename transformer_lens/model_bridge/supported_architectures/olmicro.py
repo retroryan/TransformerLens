@@ -14,15 +14,17 @@ the gate, so it equals the pattern times the values. ``hook_gate`` holds the
 gate logits before the sigmoid. ``o.hook_in`` holds the gated values that
 enter ``o_proj``.
 
-Linear-attention layers are delegated to HF as one opaque component, with
-input and output hooks only. Generation uses the model's own
-``OlmicroDynamicCache``.
+Linear-attention layers run through ``OlmicroGatedDeltaNetBridge``, a member
+of the split-convolution Gated DeltaNet family, which exposes the recurrence's
+interior hooks. It refuses a layer that runs any part on flash-linear-attention.
+Generation uses the model's own ``OlmicroDynamicCache``.
 """
 
 import sys
 from typing import Any
 
 import torch
+import torch.nn as nn
 
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
@@ -33,10 +35,11 @@ from transformer_lens.model_bridge.generalized_components import (
     LinearBridge,
     PositionEmbeddingsAttentionBridge,
     RMSNormalizationBridge,
+    SeparateProjectionGatedDeltaNetBridge,
     UnembeddingBridge,
 )
-from transformer_lens.model_bridge.generalized_components.base import (
-    GeneralizedComponent,
+from transformer_lens.model_bridge.generalized_components.gated_delta_net import (
+    _resolve_hf_fn,
 )
 
 
@@ -67,6 +70,99 @@ class OlmicroAttentionBridge(PositionEmbeddingsAttentionBridge):
     def _pre_gate_output(self, attn_output: torch.Tensor) -> torch.Tensor:
         """Fire ``hook_z`` on the pattern-weighted values, before the gate."""
         return self.hook_z(attn_output)
+
+
+class OlmicroGatedDeltaNetBridge(SeparateProjectionGatedDeltaNetBridge):
+    """Olmicro's GatedDeltaNet layer on the split-convolution family.
+
+    The plugin swaps four parts for flash-linear-attention's versions when that
+    library is installed: the full-sequence kernel, the single-token kernel, the
+    q/k/v short convolutions, and the gated output norm. Binding a layer raises
+    RuntimeError unless all four are the modeling module's own PyTorch versions.
+
+    The hooked pass calls the full-sequence kernel, the convolutions and the
+    norm. It never calls the single-token kernel: only a decode step from a
+    filled cache does, inside the plugin's own forward, which the bridge hands
+    the whole layer to. That kernel is refused anyway. FLA swaps all four parts
+    together, so a fast single-token kernel almost always means the library is
+    installed, and a decode step through it would leave the PyTorch path.
+    """
+
+    def set_original_component(self, original_component: nn.Module) -> None:
+        _require_torch_path(original_component)
+        super().set_original_component(original_component)
+
+
+def _require_torch_path(gated_delta_net: nn.Module) -> None:
+    """Raise RuntimeError unless every swappable part is the PyTorch version.
+
+    The layer must be an ``OlmicroGatedDeltaNet``. The kernels are compared by
+    identity with the modeling module's ``torch_*_gated_delta_rule`` functions,
+    and the convolutions and output norm by exact class. The error names every
+    part that differs, with what was found and what was expected.
+    """
+    layer_class = type(gated_delta_net)
+    if layer_class.__name__ != "OlmicroGatedDeltaNet":
+        raise RuntimeError(
+            f"Olmicro recurrent layer is a {layer_class.__name__}, not an "
+            "OlmicroGatedDeltaNet, so its PyTorch path is unknown."
+        )
+    modeling = sys.modules[layer_class.__module__]
+    convolution = getattr(modeling, "OlmicroShortConvolution", None)
+    parts: list[tuple[str, Any, Any]] = [
+        (
+            "chunk_gated_delta_rule",
+            _resolve_hf_fn(
+                gated_delta_net, "chunk_gated_delta_rule", "torch_chunk_gated_delta_rule"
+            ),
+            getattr(modeling, "torch_chunk_gated_delta_rule", None),
+        ),
+        (
+            "recurrent_gated_delta_rule",
+            _resolve_hf_fn(
+                gated_delta_net,
+                "recurrent_gated_delta_rule",
+                "torch_recurrent_gated_delta_rule",
+            ),
+            getattr(modeling, "torch_recurrent_gated_delta_rule", None),
+        ),
+        *(
+            (name, type(getattr(gated_delta_net, name)), convolution)
+            for name in ("q_conv1d", "k_conv1d", "v_conv1d")
+        ),
+        (
+            "o_norm",
+            type(gated_delta_net.o_norm),
+            getattr(modeling, "OlmicroRMSNormGated", None),
+        ),
+    ]
+    mismatches = [
+        f"  {name}: found {_describe(found)}, expected {_describe(expected)}"
+        + (
+            " (a different object with the same name)"
+            if _describe(found) == _describe(expected)
+            else ""
+        )
+        for name, found, expected in parts
+        if found is not expected
+    ]
+    if mismatches:
+        raise RuntimeError(
+            f"Olmicro recurrent layer {gated_delta_net.layer_idx} is not on the plugin's "
+            "PyTorch path:\n"
+            + "\n".join(mismatches)
+            + "\nThe likely cause is flash-linear-attention: when it is installed, the "
+            "plugin swaps these parts in at import. If it is not installed, something "
+            "replaced or wrapped them after the modeling module loaded."
+        )
+
+
+def _describe(obj: Any) -> str:
+    """Name a function or class by module and qualified name, else by repr."""
+    qualname = getattr(obj, "__qualname__", None)
+    if qualname is None:
+        return repr(obj)
+    return f"{getattr(obj, '__module__', '?')}.{qualname}"
 
 
 class OlmicroArchitectureAdapter(ArchitectureAdapter):
@@ -127,7 +223,9 @@ class OlmicroArchitectureAdapter(ArchitectureAdapter):
                         },
                         optional=True,
                     ),
-                    "linear_attn": GeneralizedComponent(name="linear_attn", optional=True),
+                    "linear_attn": OlmicroGatedDeltaNetBridge(
+                        name="linear_attn", config=self.cfg, optional=True
+                    ),
                     "mlp": self._gated_mlp(),
                 },
             ),

@@ -74,7 +74,8 @@ def hf_model():
 
 @pytest.fixture(scope="module")
 def bridge(hf_model):
-    return _bridge(hf_model)
+    # The bridge rebinds the HF modules it wraps; keep hf_model as an untouched reference.
+    return _bridge(copy.deepcopy(hf_model))
 
 
 @pytest.fixture(scope="module")

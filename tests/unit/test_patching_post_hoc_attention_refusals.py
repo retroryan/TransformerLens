@@ -172,6 +172,7 @@ COMPUTES_ATTENTION_ITSELF = {
     "supported_architectures.llada._LLaDAAttentionBridge": True,
     "supported_architectures.llada2_moe._LLaDA2FusedAttentionBridge": False,
     "supported_architectures.minicpm._MiniCPMAttentionBridge": True,
+    "supported_architectures.olmicro.OlmicroAttentionBridge": True,
     "supported_architectures.openai_gpt._OpenAIGPTJointQKVAttentionBridge": True,
     "supported_architectures.pretrain.NativeForwardAttentionBridge": False,
     "supported_architectures.smollm3._SmolLM3AttentionBridge": True,

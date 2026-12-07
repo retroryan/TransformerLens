@@ -12,9 +12,13 @@ from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.factories.architecture_adapter_factory import (
     SUPPORTED_ARCHITECTURES,
 )
+from transformer_lens.model_bridge.generalized_components import (
+    SeparateProjectionGatedDeltaNetBridge,
+)
 from transformer_lens.model_bridge.supported_architectures.olmicro import (
     OlmicroArchitectureAdapter,
     OlmicroAttentionBridge,
+    OlmicroGatedDeltaNetBridge,
 )
 
 LAYER_TYPES = ["linear_attention", "full_attention", "linear_attention"]
@@ -71,6 +75,12 @@ class TestOlmicroComponentMapping:
         blocks = adapter.component_mapping["blocks"].submodules
         assert blocks["attn"].optional is True
         assert blocks["linear_attn"].optional is True
+
+    def test_linear_attention_uses_split_conv_family(self, adapter):
+        linear_attn = adapter.component_mapping["blocks"].submodules["linear_attn"]
+        assert isinstance(linear_attn, OlmicroGatedDeltaNetBridge)
+        assert isinstance(linear_attn, SeparateProjectionGatedDeltaNetBridge)
+        assert linear_attn.name == "linear_attn"
 
     def test_attention_gate_and_qk_norms(self, adapter):
         attn = adapter.component_mapping["blocks"].submodules["attn"]
