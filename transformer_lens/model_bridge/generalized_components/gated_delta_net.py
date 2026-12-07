@@ -38,7 +38,7 @@ def _resolve_hf_fn(hf: torch.nn.Module, instance_attr: str, module_attr: str) ->
             f"{type(hf).__name__} has neither a `{instance_attr}` attribute "
             f"(transformers < 5.15) nor a module-level `{module_attr}` in "
             f"{type(hf).__module__} (transformers >= 5.15); GatedDeltaNetBridge "
-            "supports transformers >= 5.9 and was tested up to 5.17."
+            "supports transformers >= 5.9 and was tested up to 5.23."
         )
     return fn
 
@@ -239,7 +239,8 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
                 query, key, value, g, beta, fire_hook=True
             )
             core_out = core_out.to(value.dtype)
-            final_state = state_traj[:, -1]
+            # Clone so the cache does not keep the whole trajectory alive.
+            final_state = state_traj[:, -1].clone()
         else:
             chunk_gated_delta_rule = _resolve_hf_fn(
                 hf, "chunk_gated_delta_rule", "torch_chunk_gated_delta_rule"

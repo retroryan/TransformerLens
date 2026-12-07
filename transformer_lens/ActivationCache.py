@@ -1321,8 +1321,7 @@ class ActivationCache:
         ``GatedDeltaNetBridge`` (gated delta rule) each reconstruct it — mirroring
         ``compute_head_results``. Read-only post-hoc reconstruction from cached
         hooks (no forward re-run); requires an SSM / SSM-hybrid bridge cached via
-        ``run_with_cache`` (gated-delta-net additionally needs ``use_cache=False``
-        so its interior hooks fire). See the mixer's ``compute_ssm_state`` for the
+        ``run_with_cache``. See the mixer's ``compute_ssm_state`` for the
         recurrence, shapes, and the ``time_step`` memory bound; state shape is
         family-specific, so ``layer=None`` returns a dict except when every block
         shares one mixer type.

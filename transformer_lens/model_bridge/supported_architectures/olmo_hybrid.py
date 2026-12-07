@@ -4,10 +4,11 @@ AllenAI's OLMo Hybrid (``OlmoHybridForCausalLM``, Olmo-Hybrid-7B):
 alternating layer types — OLMo2-style full-attention layers (post-norms
 in the residual, full-width QK-norm, NoPE mode when position embeddings
 are withheld) and GatedDeltaNet linear-attention layers (pre-norm, with
-separate q/k/v short convolutions). Attention stays HF-native; the
-linear-attention layers run through SeparateProjectionGatedDeltaNetBridge, which
-exposes the GatedDeltaNet interior hooks. Generation uses the model's own
-OlmoHybridDynamicCache.
+q/k/v short convolutions: separate before transformers 5.15, one fused conv1d
+from 5.15). Attention stays HF-native; the linear-attention layers run through
+SeparateProjectionGatedDeltaNetBridge, which exposes the GatedDeltaNet interior
+hooks. Generation uses the model's own cache: OlmoHybridDynamicCache before
+transformers 5.15, DynamicCache's linear-attention layers from 5.15.
 """
 
 from typing import Any
@@ -125,11 +126,11 @@ class OlmoHybridArchitectureAdapter(ArchitectureAdapter):
         device: Any,
         dtype: Any,
     ) -> Any:
-        """OLMo Hybrid keeps per-layer q/k/v conv states in its own cache class."""
+        """OLMo Hybrid's own cache class before transformers 5.15, else DynamicCache."""
         from transformers.cache_utils import DynamicCache
         from transformers.models.olmo_hybrid import modeling_olmo_hybrid
 
-        # transformers 5.17 folded the conv states into DynamicCache's linear-attention layers.
+        # transformers 5.15 folded the conv states into DynamicCache's linear-attention layers.
         cache_cls = getattr(modeling_olmo_hybrid, "OlmoHybridDynamicCache", None)
         if cache_cls is not None:
             return cache_cls(config=hf_model.config)
