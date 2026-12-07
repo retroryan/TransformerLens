@@ -465,7 +465,7 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
         non-pad positions; pad-position state is out of contract.
 
         Args:
-            cache: ActivationCache from ``run_with_cache(..., use_cache=False)``.
+            cache: ActivationCache from ``run_with_cache(tokens)`` on the bridge.
             layer_idx: Block index for this linear_attn layer.
             time_step: If given, return only ``S`` at that position
                 (``[batch, n_v_heads, head_k_dim, head_v_dim]``). None returns
@@ -489,7 +489,7 @@ class GatedDeltaNetBridge(SSMStateHookMixin, GeneralizedComponent):
             if key not in cache:
                 raise RuntimeError(
                     f"compute_ssm_state needs {key!r} in cache. Run "
-                    "run_with_cache(tokens, use_cache=False) on the bridge first."
+                    "run_with_cache(tokens) on the bridge first."
                 )
 
         q = cache[q_key].float()  # [batch, seq, n_k_heads, head_k_dim]
