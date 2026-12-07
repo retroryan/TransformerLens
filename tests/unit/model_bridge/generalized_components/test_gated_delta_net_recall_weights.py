@@ -5,9 +5,12 @@ source. These tests pin it against the bridge's own eager scan, with grouped
 query heads and write strengths up to 2, and check the erase term by hand.
 """
 
+from typing import Any
+
 import pytest
 import torch
 
+from transformer_lens.ActivationCache import ActivationCache
 from transformer_lens.model_bridge.generalized_components.gated_delta_net import (
     GatedDeltaNetBridge,
 )
@@ -15,7 +18,7 @@ from transformer_lens.model_bridge.generalized_components.gated_delta_net import
 PREFIX = "blocks.0.linear_attn"
 
 
-def _hooks(
+def _hook_tensors(
     batch: int, seq: int, n_k: int, n_v: int, k_dim: int, v_dim: int, max_beta: float
 ) -> dict[str, torch.Tensor]:
     torch.manual_seed(0)
@@ -26,6 +29,11 @@ def _hooks(
         f"{PREFIX}.hook_beta": max_beta * torch.rand(batch, seq, n_v, dtype=torch.float64),
         f"{PREFIX}.hook_log_decay": -torch.rand(batch, seq, n_v, dtype=torch.float64),
     }
+
+
+def _hooks(**shape: Any) -> ActivationCache:
+    # The read-out only indexes the cache, so no model is needed behind it.
+    return ActivationCache(_hook_tensors(**shape), model=None)
 
 
 @pytest.mark.parametrize("max_beta", [1.0, 2.0], ids=["sigmoid", "neg_eigval"])
@@ -79,12 +87,15 @@ def test_full_strength_write_erases_earlier_source_on_same_key() -> None:
     """A later write with beta=1 to the same key replaces what the earlier one stored."""
     bridge = GatedDeltaNetBridge(name="linear_attn")
     same_vector = torch.tensor([1.0, 0.0]).expand(1, 2, 1, 2)  # [batch, seq, head, dim]
-    cache = {
-        f"{PREFIX}.hook_q": same_vector,
-        f"{PREFIX}.hook_k": same_vector,
-        f"{PREFIX}.hook_beta": torch.tensor([[[0.5], [1.0]]]),
-        f"{PREFIX}.hook_log_decay": torch.tensor([[[-0.1], [-0.2]]]),
-    }
+    cache = ActivationCache(
+        {
+            f"{PREFIX}.hook_q": same_vector,
+            f"{PREFIX}.hook_k": same_vector,
+            f"{PREFIX}.hook_beta": torch.tensor([[[0.5], [1.0]]]),
+            f"{PREFIX}.hook_log_decay": torch.tensor([[[-0.1], [-0.2]]]),
+        },
+        model=None,
+    )
 
     recall = bridge.compute_recall_weights(cache, layer_idx=0)
 
@@ -100,8 +111,9 @@ def test_full_strength_write_erases_earlier_source_on_same_key() -> None:
 
 def test_missing_hook_raises() -> None:
     bridge = GatedDeltaNetBridge(name="linear_attn")
-    cache = _hooks(batch=1, seq=3, n_k=1, n_v=1, k_dim=4, v_dim=4, max_beta=1.0)
-    del cache[f"{PREFIX}.hook_log_decay"]
+    tensors = _hook_tensors(batch=1, seq=3, n_k=1, n_v=1, k_dim=4, v_dim=4, max_beta=1.0)
+    del tensors[f"{PREFIX}.hook_log_decay"]
+    cache = ActivationCache(tensors, model=None)
 
     with pytest.raises(RuntimeError, match="hook_log_decay"):
         bridge.compute_recall_weights(cache, layer_idx=0)
