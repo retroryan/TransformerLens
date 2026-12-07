@@ -132,7 +132,13 @@ def _layer_states(cache, layer_idx: int) -> list[torch.Tensor]:
     states = []
     for attr in ("conv_states", "recurrent_states"):
         value = getattr(layer, attr)
-        states.extend(value if isinstance(value, (list, tuple)) else [value])
+        # A tensor, a list of them, or (transformers 5.14 to 5.20) a dict keyed by state index.
+        if isinstance(value, dict):
+            states.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            states.extend(value)
+        else:
+            states.append(value)
     assert states and all(isinstance(t, torch.Tensor) for t in states)
     return states
 
